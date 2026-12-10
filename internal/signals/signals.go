@@ -25,6 +25,7 @@ type ApprovalWithdrawn struct {
 	ID string
 }
 
+// Exit is always the last signal from a runner.
 type Exit struct {
 	Error error
 }
