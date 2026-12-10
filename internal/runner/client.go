@@ -16,23 +16,41 @@ var ErrNotPending = errors.New("runner: approval not pending")
 // hangarClient is the acp.Client implementation for one agent process.
 // It forwards agent callbacks to the supervisor as signals.
 type hangarClient struct {
-	// The runner lifetime which outlives any single request.
-	life    context.Context
 	signals chan<- signals.Signal
 
 	mu      sync.Mutex
 	pending map[string]chan acp.RequestPermissionOutcome
+	closed  bool
+	active  sync.WaitGroup
 }
 
 var _ acp.Client = (*hangarClient)(nil)
 
-func (c *hangarClient) SessionUpdate(ctx context.Context, n acp.SessionNotification) error {
-	return c.send(ctx, signals.Signal{Update: &n})
+func (c *hangarClient) SessionUpdate(_ context.Context, n acp.SessionNotification) error {
+	if !c.enter() {
+		return nil
+	}
+	defer c.active.Done()
+
+	c.send(signals.Signal{Update: &n})
+
+	return nil
 }
 
 // RequestPermission blocks the agent until resolve is called with the same ID or ctx is done.
 // If ctx ends first, the approval is withdrawn and the agent receives a cancelled outcome.
 func (c *hangarClient) RequestPermission(ctx context.Context, req acp.RequestPermissionRequest) (acp.RequestPermissionResponse, error) {
+	cancelled := acp.RequestPermissionResponse{
+		Outcome: acp.RequestPermissionOutcome{
+			Cancelled: &acp.RequestPermissionOutcomeCancelled{},
+		},
+	}
+
+	if !c.enter() {
+		return cancelled, nil
+	}
+	defer c.active.Done()
+
 	id := rand.Text()
 	answer := make(chan acp.RequestPermissionOutcome, 1)
 
@@ -43,16 +61,7 @@ func (c *hangarClient) RequestPermission(ctx context.Context, req acp.RequestPer
 	c.pending[id] = answer
 	c.mu.Unlock()
 
-	cancelled := acp.RequestPermissionResponse{
-		Outcome: acp.RequestPermissionOutcome{
-			Cancelled: &acp.RequestPermissionOutcomeCancelled{},
-		},
-	}
-
-	if err := c.send(ctx, signals.Signal{Approval: &signals.Approval{ID: id, ToolCall: req.ToolCall, Options: req.Options}}); err != nil {
-		c.claim(id)
-		return cancelled, nil
-	}
+	c.send(signals.Signal{Approval: &signals.Approval{ID: id, ToolCall: req.ToolCall, Options: req.Options}})
 
 	select {
 	case outcome := <-answer:
@@ -65,8 +74,7 @@ func (c *hangarClient) RequestPermission(ctx context.Context, req acp.RequestPer
 		return acp.RequestPermissionResponse{Outcome: <-answer}, nil
 	}
 
-	// If the runner is stopped, its Exit signal expires the approval instead.
-	_ = c.send(c.life, signals.Signal{Withdrawn: &signals.ApprovalWithdrawn{ID: id}})
+	c.send(signals.Signal{Withdrawn: &signals.ApprovalWithdrawn{ID: id}})
 
 	return cancelled, nil
 }
@@ -95,15 +103,30 @@ func (c *hangarClient) claim(id string) (chan acp.RequestPermissionOutcome, bool
 	return answer, ok
 }
 
-// send blocks rather than drops, so a lost signal leaves a chat stuck forever.
-func (c *hangarClient) send(ctx context.Context, s signals.Signal) error {
-	select {
-	case c.signals <- s:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+// enter registers a callback that may send. It returns false once drain has started.
+func (c *hangarClient) enter() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.closed {
+		return false
 	}
+	c.active.Add(1)
+
+	return true
 }
+
+// drain stops new callbacks and waits for the running ones to return.
+func (c *hangarClient) drain() {
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
+
+	c.active.Wait()
+}
+
+// send blocks rather than drops: the supervisor reads until Exit, and a lost signal leaves a chat stuck forever.
+func (c *hangarClient) send(s signals.Signal) { c.signals <- s }
 
 // Hangar does not advertise these capabilities, so agents should never call them.
 
