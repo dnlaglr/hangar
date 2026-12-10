@@ -170,6 +170,8 @@ Agents must exit before step 5 because Windows cannot delete files that a runnin
 4. The UI shows the request and the Notifier fires an OS notification and updates the tray badge.
 5. The user answers. The UI sends `ResolveApproval`.
 6. The orchestrator checks the approval is still pending (otherwise the command fails), records `ApprovalResolved`, and only then tells the Supervisor to deliver the answer through the Runner.
+
+If the agent withdraws a request before it is answered, the Runner signals `ApprovalWithdrawn` and the orchestrator removes it from pending.
  
 Stopping a chat with a pending approval resolves it as cancelled before the agent is stopped.
  
