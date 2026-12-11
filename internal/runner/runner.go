@@ -43,8 +43,8 @@ type StartOptions struct {
 
 type Runner struct {
 	SessionID acp.SessionId
-	Conn      *acp.ClientSideConnection
-	Client    *hangarClient
+	conn      *acp.ClientSideConnection
+	client    *hangarClient
 
 	signals chan<- signals.Signal
 	stdout  *markedStdout
@@ -90,9 +90,9 @@ func Start(ctx context.Context, opts StartOptions) (*Runner, error) {
 	}
 
 	r := &Runner{signals: opts.Signals, stop: stop}
-	r.Client = &hangarClient{signals: opts.Signals, nonce: rand.Text(), stdoutDone: make(chan struct{})}
-	r.stdout = &markedStdout{stdout: stdout, nonce: r.Client.nonce}
-	r.Conn = acp.NewClientSideConnection(r.Client, stdin, r.stdout)
+	r.client = &hangarClient{signals: opts.Signals, nonce: rand.Text(), stdoutDone: make(chan struct{})}
+	r.stdout = &markedStdout{stdout: stdout, nonce: r.client.nonce}
+	r.conn = acp.NewClientSideConnection(r.client, stdin, r.stdout)
 
 	if err := r.handshake(ctx, opts.Dir); err != nil {
 		stop()
@@ -107,7 +107,7 @@ func Start(ctx context.Context, opts StartOptions) (*Runner, error) {
 
 func (r *Runner) handshake(ctx context.Context, dir string) error {
 	// No client capabilities are advertised, so the agent never calls the fs or terminal methods.
-	res, err := r.Conn.Initialize(ctx, acp.InitializeRequest{ProtocolVersion: acp.ProtocolVersionNumber})
+	res, err := r.conn.Initialize(ctx, acp.InitializeRequest{ProtocolVersion: acp.ProtocolVersionNumber})
 	if err != nil {
 		return fmt.Errorf("initialize: %w", err)
 	}
@@ -116,7 +116,7 @@ func (r *Runner) handshake(ctx context.Context, dir string) error {
 		return fmt.Errorf("agent speaks ACP v%d, Hangar speaks v%d", res.ProtocolVersion, acp.ProtocolVersionNumber)
 	}
 
-	sess, err := r.Conn.NewSession(ctx, acp.NewSessionRequest{Cwd: dir, McpServers: []acp.McpServer{}})
+	sess, err := r.conn.NewSession(ctx, acp.NewSessionRequest{Cwd: dir, McpServers: []acp.McpServer{}})
 	if err != nil {
 		return fmt.Errorf("new session: %w", err)
 	}
@@ -134,7 +134,7 @@ func (r *Runner) wait(cmd *exec.Cmd) {
 // shutdown returns once the agent has exited and every signal it caused has been sent.
 func (r *Runner) shutdown(cmd *exec.Cmd) error {
 	// Stop closes stdin, so stdout ends when the agent exits or is killed after stopGrace.
-	<-r.Conn.Done()
+	<-r.conn.Done()
 
 	// stdout can also close while the agent keeps running.
 	t := time.AfterFunc(stopGrace, r.stop)
@@ -144,15 +144,17 @@ func (r *Runner) shutdown(cmd *exec.Cmd) error {
 	// If it stopped early (queue overflow, oversized line), it has already lost messages.
 	// The marker never comes, and the agent can no longer be reached.
 	if r.stdout.ended.Load() {
-		<-r.Client.stdoutDone
+		<-r.client.stdoutDone
 	} else {
 		r.stop()
 	}
-	r.Client.drain()
+	r.client.drain()
 
 	return cmd.Wait()
 }
 
+// markedStdout reads the agent's stdout, then one marker notification once stdout ends for any reason.
+// The SDK handles notifications in order, so the client sees the marker only after every message the agent wrote.
 type markedStdout struct {
 	stdout io.Reader
 	nonce  string
@@ -185,7 +187,7 @@ func (m *markedStdout) Read(p []byte) (int, error) {
 
 // Prompt sends one user turn and blocks until the agent ends it.
 func (r *Runner) Prompt(ctx context.Context, text string) (acp.StopReason, error) {
-	res, err := r.Conn.Prompt(ctx, acp.PromptRequest{
+	res, err := r.conn.Prompt(ctx, acp.PromptRequest{
 		SessionId: r.SessionID,
 		Prompt:    []acp.ContentBlock{acp.TextBlock(text)},
 	})
@@ -196,13 +198,13 @@ func (r *Runner) Prompt(ctx context.Context, text string) (acp.StopReason, error
 // Cancel asks the agent to end the current turn.
 // ACP also requires every pending approval to be answered as cancelled.
 func (r *Runner) Cancel(ctx context.Context) error {
-	return r.Conn.Cancel(ctx, acp.CancelNotification{SessionId: r.SessionID})
+	return r.conn.Cancel(ctx, acp.CancelNotification{SessionId: r.SessionID})
 }
 
 // Answer delivers a committed approval decision to the agent.
 // It returns ErrNotPending if the approval was already answered or withdrawn.
 func (r *Runner) Answer(approvalID string, outcome acp.RequestPermissionOutcome) error {
-	return r.Client.resolve(approvalID, outcome)
+	return r.client.resolve(approvalID, outcome)
 }
 
 // Stop closes the agent's stdin and kills it after stopGrace.
