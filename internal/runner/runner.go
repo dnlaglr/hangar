@@ -5,12 +5,15 @@
 package runner
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/acp-go-sdk"
@@ -44,11 +47,12 @@ type Runner struct {
 	Client    *hangarClient
 
 	signals chan<- signals.Signal
+	stdout  *markedStdout
 	stop    context.CancelFunc
 }
 
 // Start launches the agent and opens an ACP session in opts.Dir.
-// ctx bounds only the handshake, the agent runs until Stop is called or it exits.
+// ctx bounds only the handshake. The agent runs until Stop is called or it exits.
 func Start(ctx context.Context, opts StartOptions) (*Runner, error) {
 	if opts.Signals == nil {
 		return nil, errors.New("runner: StartOptions.Signals is nil")
@@ -86,8 +90,9 @@ func Start(ctx context.Context, opts StartOptions) (*Runner, error) {
 	}
 
 	r := &Runner{signals: opts.Signals, stop: stop}
-	r.Client = &hangarClient{signals: opts.Signals}
-	r.Conn = acp.NewClientSideConnection(r.Client, stdin, stdout)
+	r.Client = &hangarClient{signals: opts.Signals, nonce: rand.Text(), stdoutDone: make(chan struct{})}
+	r.stdout = &markedStdout{stdout: stdout, nonce: r.Client.nonce}
+	r.Conn = acp.NewClientSideConnection(r.Client, stdin, r.stdout)
 
 	if err := r.handshake(ctx, opts.Dir); err != nil {
 		stop()
@@ -135,9 +140,47 @@ func (r *Runner) shutdown(cmd *exec.Cmd) error {
 	t := time.AfterFunc(stopGrace, r.stop)
 	defer t.Stop()
 
+	// If the SDK reads to the end, the marker is queued behind every agent message.
+	// If it stopped early (queue overflow, oversized line), it has already lost messages.
+	// The marker never comes, and the agent can no longer be reached.
+	if r.stdout.ended.Load() {
+		<-r.Client.stdoutDone
+	} else {
+		r.stop()
+	}
 	r.Client.drain()
 
 	return cmd.Wait()
+}
+
+type markedStdout struct {
+	stdout io.Reader
+	nonce  string
+	// Set when stdout ends
+	marker *bytes.Reader
+	// The SDK has read past the marker
+	ended atomic.Bool
+}
+
+func (m *markedStdout) Read(p []byte) (int, error) {
+	if m.marker == nil {
+		n, err := m.stdout.Read(p)
+		if err == nil {
+			return n, nil
+		}
+		// The leading newline stops a partial last line from swallowing the marker.
+		m.marker = bytes.NewReader(fmt.Appendf(nil, "\n{\"jsonrpc\":\"2.0\",\"method\":%q,\"params\":{\"nonce\":%q}}\n", stdoutMarker, m.nonce))
+		if n > 0 {
+			return n, nil
+		}
+	}
+
+	n, err := m.marker.Read(p)
+	if err == io.EOF {
+		m.ended.Store(true)
+	}
+
+	return n, err
 }
 
 // Prompt sends one user turn and blocks until the agent ends it.

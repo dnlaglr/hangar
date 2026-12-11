@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"sync"
 
@@ -17,6 +18,10 @@ var ErrNotPending = errors.New("runner: approval not pending")
 // It forwards agent callbacks to the supervisor as signals.
 type hangarClient struct {
 	signals chan<- signals.Signal
+	// nonce is the secret in the stdout marker, so an agent can't forge it.
+	nonce string
+	// stdoutDone closes when the marker is handled. Every message the agent wrote has been delivered.
+	stdoutDone chan struct{}
 
 	mu      sync.Mutex
 	pending map[string]chan acp.RequestPermissionOutcome
@@ -24,10 +29,30 @@ type hangarClient struct {
 	active  sync.WaitGroup
 }
 
-var _ acp.Client = (*hangarClient)(nil)
+var (
+	_ acp.Client                 = (*hangarClient)(nil)
+	_ acp.ExtensionMethodHandler = (*hangarClient)(nil)
+)
+
+// stdoutMarker is the method of the notification the runner appends once the agent's stdout ends.
+const stdoutMarker = "_hangar/stdout_end"
+
+// HandleExtensionMethod accepts only the runner's stdout marker.
+func (c *hangarClient) HandleExtensionMethod(_ context.Context, method string, params json.RawMessage) (any, error) {
+	var p struct {
+		Nonce string `json:"nonce"`
+	}
+	if method != stdoutMarker || json.Unmarshal(params, &p) != nil || p.Nonce != c.nonce {
+		return nil, acp.NewMethodNotFound(method)
+	}
+	close(c.stdoutDone)
+
+	return nil, nil
+}
 
 func (c *hangarClient) SessionUpdate(_ context.Context, n acp.SessionNotification) error {
 	if !c.enter() {
+		// Only after the SDK stopped reading early. See Runner.shutdown.
 		return nil
 	}
 	defer c.active.Done()
