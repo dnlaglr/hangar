@@ -159,8 +159,8 @@ Agents must exit before step 5 because Windows cannot delete files that a runnin
 ### Sending a Message
  
 1. The UI sends `SendMessage` to a chat.
-2. The orchestrator records the user's message, then asks the Supervisor to deliver it. If the chat has no running agent, the Supervisor starts one first through the Runner.
-3. The Runner sends an ACP prompt. Streamed updates come back as signals and are recorded as events.
+2. The orchestrator records the user's message. If the chat has no running agent, it asks the Supervisor to start one, then asks the Supervisor to deliver the message.
+3. The Runner sends an ACP prompt. Streamed updates come back as signals and are recorded as events, followed by a `TurnEnded` signal once the turn is over.
  
 ### Approvals
  

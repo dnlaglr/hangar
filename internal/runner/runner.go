@@ -1,7 +1,7 @@
 // Package runner spawns and manages a single agent process.
 //
 // The runner package utilizes the agent client protocol (ACP) to communicate with a supported agent.
-// It never communicates with anything outside the single agent process it manages and only updates the supervisor through a read-only update channel.
+// It never communicates with anything outside the single agent process it manages and only reports to the supervisor through its signal channel.
 package runner
 
 import (
@@ -36,7 +36,8 @@ type StartOptions struct {
 	// Dir is both the process working directory and the ACP session cwd.
 	Dir    string
 	Stderr io.Writer
-	// Signals receives every signal from the agent, ending with Exit.
+	// Signals receives every signal from the agent.
+	// Started follows a successful handshake and Exit is always last.
 	// The caller must keep reading it, including during Prompt, from before Start until Start fails or Exit arrives.
 	Signals chan<- signals.Signal
 }
@@ -101,7 +102,11 @@ func Start(ctx context.Context, opts StartOptions) (*Runner, error) {
 		return nil, err
 	}
 
+	// Sent before wait starts, so Exit can never come first.
+	r.signals <- signals.Signal{Started: &signals.Started{SessionID: r.SessionID}}
+
 	go r.wait(cmd)
+
 	return r, nil
 }
 
