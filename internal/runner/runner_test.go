@@ -84,6 +84,10 @@ func TestStartDeliversUpdatesSentDuringHandshake(t *testing.T) {
 	if got := a.nextText(); got != "ready" {
 		t.Fatalf("got update %q, want %q", got, "ready")
 	}
+	if s := a.next(); s.Started == nil || s.Started.SessionID != "s1" {
+		t.Fatalf("got %+v, want Started for session s1", s)
+	}
+
 	if err := await(t, started); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -311,9 +315,15 @@ func (a *fakeAgent) startAsync() <-chan error {
 
 func (a *fakeAgent) start() *Runner {
 	a.t.Helper()
-	if err := await(a.t, a.startAsync()); err != nil {
+	started := a.startAsync()
+
+	if s := a.next(); s.Started == nil {
+		a.t.Fatalf("got %+v, wanted Started", s)
+	}
+	if err := await(a.t, started); err != nil {
 		a.t.Fatalf("Start: %v", err)
 	}
+
 	return a.runner
 }
 
